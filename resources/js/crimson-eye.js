@@ -1,11 +1,13 @@
 /**
- * Crimson Eye — sağ alt köşede fareyi izleyen ASCII kızıl göz.
+ * Crimson Eye — ekranın rastgele yerlerinde belirip fareyi izleyen ASCII kızıl göz.
  * crimson_eye.py'nin (numpy + OpenCV) tarayıcıya taşınmış hâli: sahne her karede
  * hücre hücre hesaplanır, her hücreye parlaklığına göre bir karakter basılır.
  *
  * - Masaüstünde ve fareli cihazlarda çalışır; dokunmatikte ve "hareketi azalt"
  *   ayarında hiç başlamaz.
- * - Göze tıklayınca kırpar; köşedeki × ile kapatılır (localStorage'da hatırlanır).
+ * - 20-35 sn görünür, söner, birkaç saniye sonra başka bir yerde yeniden açılır.
+ * - Tıklamaları engellemez; imleç yaklaşınca kırpar ve × düğmesi çıkar.
+ *   × yalnızca o oturum için kapatır, sonraki ziyarette göz geri gelir.
  */
 
 const COLS = 66, ROWS = 31;          // karakter ızgarası
@@ -22,7 +24,11 @@ const UNIT = 224;                    // orijinalde normalize 1 birim = 224 yarı
 const VSX = 4, VSY = 6;              // damar tuvalinde hücre başına örnek
 const VEIN_GAIN = 2.4 * 1.3;         // hücreler orijinalden iri, damarlar sönük kalmasın
 const HL = 1.5;                      // parlama noktaları tek hücreden küçük kalmasın
-const STORAGE_KEY = 'ba-crimson-eye-off';
+const SESSION_KEY = 'ba-crimson-eye-closed';
+const LEGACY_KEY = 'ba-crimson-eye-off';  // eski sürüm kalıcı kapatıyordu, temizlenir
+const VISIBLE_MS = [20000, 35000];
+const HIDDEN_MS = [3000, 8000];
+const FADE_MS = 800;
 
 const RED = [0.90, 0.04, 0.05];
 const VRED = [1.0, 0.03, 0.06];
@@ -174,6 +180,16 @@ class CrimsonEye {
         this.canvas = target;
         this.ctx = target.getContext('2d');
         this.resize();
+    }
+
+    /** Yeni belirişte damarlar baştan büyüsün. */
+    reset() {
+        this.segIdx = 0;
+        this.veinKey = '';
+        this.veinX.save();
+        this.veinX.setTransform(1, 0, 0, 1, 0, 0);
+        this.veinX.clearRect(0, 0, this.veinC.width, this.veinC.height);
+        this.veinX.restore();
     }
 
     resize() {
@@ -397,78 +413,147 @@ class CrimsonEye {
 // ----------------------------------------------------------------- widget
 function injectStyles() {
     const css = `
-#crimson-eye{position:fixed;right:12px;bottom:8px;z-index:40;line-height:0;cursor:pointer;
-  opacity:0;transition:opacity .6s ease;
+#crimson-eye-wrap{position:fixed;left:0;top:0;z-index:40;line-height:0;pointer-events:none;
+  opacity:0;transition:opacity ${FADE_MS}ms ease}
+#crimson-eye-wrap.is-on{opacity:1}
+#crimson-eye{display:block;pointer-events:none;
   -webkit-mask-image:radial-gradient(ellipse 50% 50% at 50% 50%,#000 62%,transparent 100%);
           mask-image:radial-gradient(ellipse 50% 50% at 50% 50%,#000 62%,transparent 100%);
-  background:radial-gradient(ellipse 50% 50% at 50% 50%,rgba(0,0,0,.75) 40%,transparent 100%)}
-#crimson-eye.is-on{opacity:1}
-#crimson-eye-close{position:fixed;right:22px;bottom:${Math.round(DISPLAY_W * H / W) - 26}px;z-index:41;
+  background:radial-gradient(ellipse 50% 50% at 50% 50%,rgba(0,0,0,.7) 40%,transparent 100%)}
+#crimson-eye-close{position:absolute;right:26px;top:26px;
   width:22px;height:22px;border-radius:9999px;border:1px solid rgba(255,255,255,.12);
   background:rgba(23,23,23,.85);color:#a3a3a3;font:14px/20px Inter,sans-serif;text-align:center;
   cursor:pointer;opacity:0;pointer-events:none;transition:opacity .2s ease}
-#crimson-eye-wrap:hover #crimson-eye-close,#crimson-eye-close:focus-visible{opacity:1;pointer-events:auto}
+#crimson-eye-wrap.is-on.is-near #crimson-eye-close{opacity:1;pointer-events:auto}
 #crimson-eye-close:hover{color:#fff;background:#c026d3}`;
     const el = document.createElement('style');
     el.textContent = css;
     document.head.appendChild(el);
 }
 
+const between = ([a, b]) => a + Math.random() * (b - a);
+
 export function initCrimsonEye() {
     if (!window.matchMedia('(hover: hover) and (pointer: fine) and (min-width: 768px)').matches) return;
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    try { if (localStorage.getItem(STORAGE_KEY) === '1') return; } catch { /* gizli sekme */ }
+    try {
+        localStorage.removeItem(LEGACY_KEY);
+        if (sessionStorage.getItem(SESSION_KEY) === '1') return;
+    } catch { /* gizli sekme */ }
 
     injectStyles();
     const wrap = document.createElement('div');
     wrap.id = 'crimson-eye-wrap';
+    wrap.setAttribute('aria-hidden', 'true');
     const cv = document.createElement('canvas');
     cv.id = 'crimson-eye';
-    cv.setAttribute('aria-hidden', 'true');
     const close = document.createElement('button');
     close.id = 'crimson-eye-close';
     close.type = 'button';
-    close.setAttribute('aria-label', 'Gözü kapat');
+    close.tabIndex = -1;
+    close.title = 'Gözü kapat';
     close.textContent = '×';
     wrap.append(cv, close);
     document.body.appendChild(wrap);
 
     const eye = new CrimsonEye(cv);
-    requestAnimationFrame(() => cv.classList.add('is-on'));
+    const st = {
+        gx: 0, gy: 0, mx: null, my: null, lastMove: -1e9, blinkAt: -1e9,
+        raf: 0, last: 0, start: performance.now(), visible: false, timer: 0, x: null, y: null,
+    };
+    const now = () => (performance.now() - st.start) / 1000;
+    const size = () => ({ w: DISPLAY_W, h: Math.round(DISPLAY_W * H / W) });
 
-    const st = { gx: 0, gy: 0, mx: null, my: null, lastMove: -1e9, blinkAt: -1e9, raf: 0, last: 0 };
-    const start = performance.now();
-    const now = () => (performance.now() - start) / 1000;
+    /** İmleçten ve bir önceki yerden uzak, ekran içinde rastgele bir nokta seçer. */
+    function pickSpot() {
+        const { w, h } = size(), m = 16;
+        const maxX = Math.max(m, window.innerWidth - w - m), maxY = Math.max(m, window.innerHeight - h - m);
+        let best = null, bestScore = -1;
+        for (let i = 0; i < 12; i++) {
+            const x = m + Math.random() * (maxX - m), y = m + Math.random() * (maxY - m);
+            const cx = x + w / 2, cy = y + h / 2;
+            const dMouse = st.mx === null ? 1e4 : Math.hypot(cx - st.mx, cy - st.my);
+            const dPrev = st.x === null ? 1e4 : Math.hypot(x - st.x, y - st.y);
+            const score = Math.min(dMouse, 320) + Math.min(dPrev, 260);
+            if (score > bestScore) { best = { x, y }; bestScore = score; }
+            if (dMouse >= 320 && dPrev >= 260) break;
+        }
+        return best;
+    }
 
-    const onMove = (e) => { st.mx = e.clientX; st.my = e.clientY; st.lastMove = now(); };
+    function appear() {
+        const { x, y } = pickSpot();
+        st.x = x; st.y = y;
+        wrap.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+        eye.reset();
+        st.start = performance.now();
+        st.blinkAt = -1e9;
+        st.visible = true;
+        requestAnimationFrame(() => wrap.classList.add('is-on'));
+        st.timer = setTimeout(vanish, between(VISIBLE_MS));
+    }
+
+    function vanish() {
+        wrap.classList.remove('is-on', 'is-near');
+        st.timer = setTimeout(() => {
+            st.visible = false;
+            st.timer = setTimeout(appear, between(HIDDEN_MS));
+        }, FADE_MS);
+    }
+
+    /** İmleç göze yaklaşınca kırp ve × düğmesini göster. */
+    function checkNear() {
+        if (!st.visible || st.mx === null) return;
+        const { w, h } = size();
+        const dx = (st.mx - (st.x + w / 2)) / (w * 0.40), dy = (st.my - (st.y + h / 2)) / (h * 0.40);
+        const wasNear = wrap.classList.contains('is-near');
+        const inBox = st.mx >= st.x && st.mx <= st.x + w && st.my >= st.y && st.my <= st.y + h;
+        const near = dx * dx + dy * dy < 1 || (wasNear && inBox);   // × köşede, ona giderken kaybolmasın
+        if (near && !wasNear && now() - st.blinkAt > 1.2) st.blinkAt = now();
+        wrap.classList.toggle('is-near', near);
+    }
+
+    const onMove = (e) => {
+        st.mx = e.clientX; st.my = e.clientY;
+        st.lastMove = performance.now();
+        checkNear();
+    };
     const onLeave = () => { st.lastMove = -1e9; };
+    const onResize = () => {
+        eye.resize();
+        if (st.x === null) return;
+        const { w, h } = size();
+        st.x = clamp(st.x, 16, Math.max(16, window.innerWidth - w - 16));
+        st.y = clamp(st.y, 16, Math.max(16, window.innerHeight - h - 16));
+        wrap.style.transform = `translate(${Math.round(st.x)}px, ${Math.round(st.y)}px)`;
+    };
     window.addEventListener('pointermove', onMove, { passive: true });
     document.documentElement.addEventListener('mouseleave', onLeave);
-    window.addEventListener('resize', () => eye.resize());
-    cv.addEventListener('click', () => { st.blinkAt = now(); });
+    window.addEventListener('resize', onResize);
     close.addEventListener('click', () => {
+        clearTimeout(st.timer);
         cancelAnimationFrame(st.raf);
         window.removeEventListener('pointermove', onMove);
         document.documentElement.removeEventListener('mouseleave', onLeave);
-        try { localStorage.setItem(STORAGE_KEY, '1'); } catch { /* yok say */ }
-        cv.classList.remove('is-on');
-        setTimeout(() => wrap.remove(), 600);
+        window.removeEventListener('resize', onResize);
+        try { sessionStorage.setItem(SESSION_KEY, '1'); } catch { /* yok say */ }
+        wrap.classList.remove('is-on', 'is-near');
+        setTimeout(() => wrap.remove(), FADE_MS);
     });
 
     const tick = (ms) => {
         st.raf = requestAnimationFrame(tick);
-        if (ms - st.last < 1000 / FPS - 2) return;
+        if (!st.visible || ms - st.last < 1000 / FPS - 2) return;
         st.last = ms;
         const t = now();
 
         // hedef bakış: fare varsa ona, yoksa yavaş süzülme
         let tx, ty;
-        if (st.mx !== null && t - st.lastMove < 5) {
-            const rect = cv.getBoundingClientRect();
-            const dx = st.mx - (rect.left + rect.width / 2);
-            const dy = st.my - (rect.top + rect.height / 2);
-            tx = 0.50 * Math.tanh(dx / (rect.width * 1.4));
-            ty = 0.15 * Math.tanh(dy / (rect.height * 1.2));
+        if (st.mx !== null && performance.now() - st.lastMove < 5000) {
+            const { w, h } = size();
+            const dx = st.mx - (st.x + w / 2), dy = st.my - (st.y + h / 2);
+            tx = 0.50 * Math.tanh(dx / (w * 1.4));
+            ty = 0.15 * Math.tanh(dy / (h * 1.2));
         } else {
             tx = 0.06 * Math.sin(t * 0.7) + 0.03 * Math.sin(t * 1.9 + 1.0);
             ty = 0.02 * Math.sin(t * 1.1);
@@ -476,7 +561,7 @@ export function initCrimsonEye() {
         st.gx += (tx - st.gx) * 0.25;   // yumuşak geçiş
         st.gy += (ty - st.gy) * 0.25;
 
-        // göz kırpma: 7.5 sn'den sonra 6.3 sn'de bir, ayrıca tıklayınca
+        // göz kırpma: 7.5 sn'den sonra 6.3 sn'de bir, ayrıca imleç yaklaşınca
         const tb = t > 7 ? (t - 7.5) % 6.3 : 99;
         const tc = t - st.blinkAt;
         const blink = Math.max(Math.exp(-(((tb - 0.15) / 0.09) ** 2)), Math.exp(-(((tc - 0.15) / 0.09) ** 2)));
@@ -484,4 +569,5 @@ export function initCrimsonEye() {
         eye.render(t, st.gx, st.gy, blink);
     };
     st.raf = requestAnimationFrame(tick);
+    st.timer = setTimeout(appear, between([1500, 4000]));
 }
